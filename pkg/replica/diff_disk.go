@@ -161,12 +161,50 @@ func (d *diffDisk) fullWriteAt(buf []byte, offset int64) (int, error) {
 
 	c, err := d.files[target].WriteAt(buf, offset)
 
-	// Regardless of err mark bytes as written
-	for i := int64(0); i < sectors; i++ {
+	written := sectors
+	if err != nil {
+		written = int64(c) / d.sectorSize
+	}
+	for i := int64(0); i < written; i++ {
 		d.location[startSector+i] = target
 	}
 
+	if err != nil {
+		if errDiscard := d.discardFailedWrite(startSector+written, sectors-written); errDiscard != nil {
+			err = errors.Wrapf(err, "failed to discard the failed write from the volume head (%v)", errDiscard)
+		}
+	}
+
 	return c, err
+}
+
+// discardFailedWrite removes from the volume head the blocks that a failed write
+// allocated in sectors which the head did not hold before. Left there, they would
+// make lookup and the snapshot prune take the head as the owner of these sectors
+// and hide or punch out the only copy of the data in the older files.
+func (d *diffDisk) discardFailedWrite(startSector, sectors int64) error {
+	target := byte(len(d.files) - 1)
+	for sector := startSector; sector < startSector+sectors; sector++ {
+		if d.location[sector] == target {
+			continue
+		}
+		offset := sector * d.sectorSize
+		extents, errno := fibmap.Fiemap(d.files[target].Fd(), uint64(offset), uint64(d.sectorSize), 1)
+		if errno != 0 {
+			return errno
+		}
+		if len(extents) == 0 {
+			continue
+		}
+		// With an unknown location, written blocks can be older data of the head.
+		if d.location[sector] == nilFileIndex && extents[0].Flags&fibmap.FIEMAP_EXTENT_UNWRITTEN == 0 {
+			continue
+		}
+		if _, err := d.files[target].UnmapAt(uint32(d.sectorSize), offset); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *diffDisk) ReadAt(buf []byte, offset int64) (int, error) {

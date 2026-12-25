@@ -1,9 +1,12 @@
 package replica
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"syscall"
 
 	"github.com/longhorn/longhorn-engine/pkg/types"
 	. "gopkg.in/check.v1"
@@ -378,5 +381,127 @@ func (s *TestSuite) TestComputeNominalWrittenBytes(c *C) {
 		c.Assert(result >= 0, Equals, true, Commentf("Test: %s - Result should never be negative, got: %d", tt.name, result))
 		// Additional validation - result should never exceed bufSize
 		c.Assert(result <= tt.bufSize, Equals, true, Commentf("Test: %s - Result should never exceed bufSize (%d), got: %d", tt.name, tt.bufSize, result))
+	}
+}
+
+// failingDiffDisk fails every write after writing the first written bytes. With
+// allocate, the rest of the range is left allocated but unwritten, as ext4 does
+// when a direct write that has already allocated blocks fails.
+type failingDiffDisk struct {
+	types.DiffDisk
+	written  int
+	allocate bool
+}
+
+func (f *failingDiffDisk) WriteAt(buf []byte, offset int64) (int, error) {
+	if f.written > 0 {
+		// The replica uses direct I/O, so go through a buffered descriptor to
+		// be able to stop in the middle of a sector.
+		file, err := os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), os.O_WRONLY, 0)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := file.WriteAt(buf[:f.written], offset); err != nil {
+			return 0, errors.Join(err, file.Close())
+		}
+		if err := errors.Join(file.Sync(), file.Close()); err != nil {
+			return 0, err
+		}
+	}
+	if f.allocate {
+		if err := syscall.Fallocate(int(f.Fd()), 0, offset+int64(f.written), int64(len(buf)-f.written)); err != nil {
+			return 0, err
+		}
+	}
+	return f.written, syscall.ENOSPC
+}
+
+// TestFailedWriteKeepsParentData checks that a sector that a failed write did
+// not reach still reads its previous data: right after the failure, after the
+// parent snapshot is pruned, and after the replica is opened again.
+func (s *TestSuite) TestFailedWriteKeepsParentData(c *C) {
+	tests := []struct {
+		name string
+		// head is written before the failure, at sector 2
+		head []byte
+		// reopen makes the replica forget the sector locations before the write
+		reopen   bool
+		fail     bool
+		written  int
+		allocate bool
+		offset   int64
+		length   int
+		expected []byte
+	}{
+		{name: "normal write", offset: b, length: 2 * b, expected: sectors(1, 9, 9, 4)},
+		{name: "full failure", fail: true, offset: b, length: 2 * b, expected: sectors(1, 2, 3, 4)},
+		{name: "full failure, blocks allocated", fail: true, allocate: true, offset: b, length: 2 * b, expected: sectors(1, 2, 3, 4)},
+		{name: "full failure, blocks allocated, unknown location", reopen: true, fail: true, allocate: true, offset: b, length: 2 * b, expected: sectors(1, 2, 3, 4)},
+		{name: "partial write", fail: true, written: b, offset: b, length: 3 * b, expected: sectors(1, 9, 3, 4)},
+		{name: "partial write, blocks allocated", fail: true, written: b, allocate: true, offset: b, length: 3 * b, expected: sectors(1, 9, 3, 4)},
+		{name: "partial write, stopped inside a sector", fail: true, written: b + bs, allocate: true, offset: b, length: 3 * b, expected: sectors(1, 9, 3, 4)},
+		{name: "unaligned write", fail: true, offset: b + bs, length: bs, expected: sectors(1, 2, 3, 4)},
+		{name: "unaligned write, blocks allocated", fail: true, allocate: true, offset: b + bs, length: bs, expected: sectors(1, 2, 3, 4)},
+		{name: "head data", head: sectors(5), fail: true, allocate: true, offset: b, length: 3 * b, expected: sectors(1, 2, 5, 4)},
+		{name: "head data, unknown location", head: sectors(5), reopen: true, fail: true, allocate: true, offset: b, length: 3 * b, expected: sectors(1, 2, 5, 4)},
+	}
+
+	for _, tt := range tests {
+		func() {
+			comment := Commentf("Test: %s", tt.name)
+			dir := c.MkDir()
+			r, err := New(context.Background(), 4*b, b, dir, nil, true, false, 250, 0, false, false, types.ReplicaStateInitial, 4*b, "")
+			c.Assert(err, IsNil, comment)
+			defer func() { c.Assert(r.Close(), IsNil, comment) }()
+
+			_, err = r.WriteAt(sectors(1, 2, 3, 4), 0)
+			c.Assert(err, IsNil, comment)
+			c.Assert(r.Snapshot("000", true, getNow(), nil), IsNil, comment)
+			if tt.head != nil {
+				_, err = r.WriteAt(tt.head, 2*b)
+				c.Assert(err, IsNil, comment)
+			}
+			reopen := func() {
+				old := r
+				r, err = old.Reload()
+				c.Assert(err, IsNil, comment)
+				c.Assert(old.Close(), IsNil, comment)
+			}
+			if tt.reopen {
+				reopen()
+			}
+
+			head := len(r.volume.files) - 1
+			disk := r.volume.files[head]
+			if tt.fail {
+				r.volume.files[head] = &failingDiffDisk{DiffDisk: disk, written: tt.written, allocate: tt.allocate}
+			}
+			buf := make([]byte, tt.length)
+			fill(buf, 9)
+			_, err = r.WriteAt(buf, tt.offset)
+			if tt.fail {
+				c.Assert(errors.Is(err, syscall.ENOSPC), Equals, true, comment)
+			} else {
+				c.Assert(err, IsNil, comment)
+			}
+			r.volume.files[head] = disk
+
+			check := func(when string) {
+				got := make([]byte, 4*b)
+				_, err := r.ReadAt(got, 0)
+				c.Assert(err, IsNil, comment)
+				for i := range got {
+					if got[i] != tt.expected[i] {
+						c.Errorf("%s: %s: byte %d is %d, expected %d", tt.name, when, i, got[i], tt.expected[i])
+						return
+					}
+				}
+			}
+			check("after the write")
+			purgeSnapshot(c, r, "000")
+			check("after the prune")
+			reopen()
+			check("after the reopen")
+		}()
 	}
 }
